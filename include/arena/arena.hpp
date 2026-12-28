@@ -572,22 +572,25 @@ public:
    * Returns Expected<T*> for monadic error handling.
    */
   template <Creatable T, typename... Args>
-  [[nodiscard]] auto Create(Args &&...args) noexcept -> Expected<T *> try {
-    return allocateAligned(sizeof(T), std::max<uint64_t>(kByteSize, alignof(T)))
-        .transform([&, this](char *ptr) {
-          Construct<T>(ptr, *this, std::forward<Args>(args)...);
-          return reinterpret_cast<T *>(ptr);
-        })
-        .and_then([&, this](T *result) -> Expected<T *> {
-          return RegisterDestructor<T>(result).transform([&, this, result]() {
-            if (_options.on_arena_allocation != nullptr) [[unlikely]] {
-              _options.on_arena_allocation(&typeid(T), sizeof(T), _cookie);
-            }
-            return result;
+  [[nodiscard]] auto Create(Args &&...args) noexcept -> Expected<T *> {
+    try {
+      return allocateAligned(sizeof(T),
+                             std::max<uint64_t>(kByteSize, alignof(T)))
+          .transform([&, this](char *ptr) {
+            Construct<T>(ptr, *this, std::forward<Args>(args)...);
+            return reinterpret_cast<T *>(ptr);
+          })
+          .and_then([&, this](T *result) -> Expected<T *> {
+            return RegisterDestructor<T>(result).transform([&, this, result]() {
+              if (_options.on_arena_allocation != nullptr) [[unlikely]] {
+                _options.on_arena_allocation(&typeid(T), sizeof(T), _cookie);
+              }
+              return result;
+            });
           });
-        });
-  } catch (const std::bad_alloc &) {
-    return std::unexpected(ArenaError::AllocationFailed);
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(ArenaError::AllocationFailed);
+    }
   }
 
   /*
@@ -599,27 +602,29 @@ public:
   template <Creatable T>
   [[nodiscard]] auto CreateArray(uint64_t num) noexcept -> Expected<T *>
     requires TriviallyDestructible<T>
-  try {
-    if (num > std::numeric_limits<uint64_t>::max() / sizeof(T)) {
-      auto output_message =
-          format_create_array_overflow(num, typeid(T).name(), sizeof(T));
-      _options.logger_func(output_message);
-      return std::unexpected(ArenaError::OverflowDetected);
+  {
+    try {
+      if (num > std::numeric_limits<uint64_t>::max() / sizeof(T)) {
+        auto output_message =
+            format_create_array_overflow(num, typeid(T).name(), sizeof(T));
+        _options.logger_func(output_message);
+        return std::unexpected(ArenaError::OverflowDetected);
+      }
+      const uint64_t size = sizeof(T) * num;
+      return allocateAligned(size, std::max<uint64_t>(kByteSize, alignof(T)))
+          .transform([&](char *ptr) {
+            T *curr = reinterpret_cast<T *>(ptr);
+            for (uint64_t i = 0; i < num; ++i) {
+              Construct<T>(curr++, *this);
+            }
+            if (_options.on_arena_allocation != nullptr) [[unlikely]] {
+              _options.on_arena_allocation(&typeid(T), size, _cookie);
+            }
+            return reinterpret_cast<T *>(ptr);
+          });
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(ArenaError::AllocationFailed);
     }
-    const uint64_t size = sizeof(T) * num;
-    return allocateAligned(size, std::max<uint64_t>(kByteSize, alignof(T)))
-        .transform([&](char *ptr) {
-          T *curr = reinterpret_cast<T *>(ptr);
-          for (uint64_t i = 0; i < num; ++i) {
-            Construct<T>(curr++, *this);
-          }
-          if (_options.on_arena_allocation != nullptr) [[unlikely]] {
-            _options.on_arena_allocation(&typeid(T), size, _cookie);
-          }
-          return reinterpret_cast<T *>(ptr);
-        });
-  } catch (const std::bad_alloc &) {
-    return std::unexpected(ArenaError::AllocationFailed);
   }
 
   /*
