@@ -55,7 +55,7 @@ using std::pmr::memory_resource;
  * Provides rich error information instead of just nullptr.
  */
 enum class ArenaError : uint8_t {
-  AllocationFailed,   // block_alloc returned nullptr
+  AllocationFailed,   // allocation or object construction ran out of memory
   OverflowDetected,   // size calculation overflow
   CleanupFailed,      // cleanup registration failed
   ResourceInitFailed, // memory_resource creation failed
@@ -470,9 +470,7 @@ public:
                                      std::source_location::current()) noexcept
       -> Expected<Arena> {
     Arena arena(std::move(opts), loc);
-    try {
-      (void)arena.get_memory_resource();
-    } catch (const std::bad_alloc &) {
+    if (arena._resource == nullptr) {
       return std::unexpected(ArenaError::ResourceInitFailed);
     }
     return arena;
@@ -574,7 +572,7 @@ public:
    * Returns Expected<T*> for monadic error handling.
    */
   template <Creatable T, typename... Args>
-  [[nodiscard]] auto Create(Args &&...args) noexcept -> Expected<T *> {
+  [[nodiscard]] auto Create(Args &&...args) noexcept -> Expected<T *> try {
     return allocateAligned(sizeof(T), std::max<uint64_t>(kByteSize, alignof(T)))
         .transform([&, this](char *ptr) {
           Construct<T>(ptr, *this, std::forward<Args>(args)...);
@@ -588,6 +586,8 @@ public:
             return result;
           });
         });
+  } catch (const std::bad_alloc &) {
+    return std::unexpected(ArenaError::AllocationFailed);
   }
 
   /*
@@ -599,7 +599,7 @@ public:
   template <Creatable T>
   [[nodiscard]] auto CreateArray(uint64_t num) noexcept -> Expected<T *>
     requires TriviallyDestructible<T>
-  {
+  try {
     if (num > std::numeric_limits<uint64_t>::max() / sizeof(T)) {
       auto output_message =
           format_create_array_overflow(num, typeid(T).name(), sizeof(T));
@@ -618,6 +618,8 @@ public:
           }
           return reinterpret_cast<T *>(ptr);
         });
+  } catch (const std::bad_alloc &) {
+    return std::unexpected(ArenaError::AllocationFailed);
   }
 
   /*
@@ -657,14 +659,13 @@ public:
         });
   }
 
-  // Keep the resource address stable for PMR containers across Arena moves.
-  // Raw-only arenas need no resource allocation.
+  // Keep the address stable across moves. First use may throw std::bad_alloc.
   [[gnu::always_inline]] inline auto get_memory_resource() -> memory_resource * {
     if (_resource == nullptr) [[unlikely]] {
       _resource = new memory_resource{this};
     }
     return _resource;
-  };
+  }
 
   /*
    * check the ptr whether be included by the Arena.
@@ -692,7 +693,7 @@ private:
   Arena(Options &&ops, const std::source_location &loc) noexcept
       : _options(ops), _last_block(nullptr), _cookie(nullptr),
         _space_allocated(0ULL) {
-    (void)init(loc);
+    (void)init(loc, true);
   }
 
   /*
@@ -701,7 +702,8 @@ private:
    * Returns Expected<void> for monadic error handling.
    */
   [[gnu::always_inline]] inline auto
-  init(const std::source_location &loc) noexcept -> Expected<void> {
+  init(const std::source_location &loc, bool eager_resource = false) noexcept
+      -> Expected<void> {
     // Validate required options
     Assert(_options.block_alloc != nullptr, "block_alloc is required");
     Assert(_options.block_dealloc != nullptr, "block_dealloc is required");
@@ -710,6 +712,15 @@ private:
     Assert(_options.suggested_init_block_size > 0,
            "suggested_init_block_size must be > 0");
 
+    // Make reports resource failure at construction. Hooks may request PMR
+    // from a noexcept path, so create it before handing the arena to them.
+    if (eager_resource || _options.on_arena_init || _options.on_arena_reset ||
+        _options.on_arena_destruction) {
+      _resource = new (std::nothrow) memory_resource{this};
+      if (_resource == nullptr) {
+        return std::unexpected(ArenaError::ResourceInitFailed);
+      }
+    }
     if (_options.on_arena_init != nullptr) [[unlikely]] {
       _cookie = _options.on_arena_init(this, loc);
     }
@@ -862,13 +873,9 @@ private:
 
   friend class ArenaTestHelper;
 
-  /*
-   * because of using 'new placement' do not need to allocate memory
-   * so no bad_alloc will be thrown
-   */
   template <typename T, typename... Args>
   [[gnu::always_inline]] inline static auto Construct(void *ptr, Arena &arena,
-                                                      Args &&...args) noexcept
+                                                      Args &&...args)
       -> T * {
     // placement new make the new Object T is in the ptr-> memory.
     if constexpr (std::is_constructible_v<T, Args...,

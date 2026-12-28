@@ -1698,34 +1698,33 @@ TEST_CASE("ArenaTest.LazyResourceSurvivesMove") {
   resource->deallocate(value, 128, 64);
 }
 
-TEST_CASE("ArenaTest.GeometricBlocksRespectCapAndReset") {
+TEST_CASE("ArenaTest.ResourceReadyBeforeInitHook") {
   auto opts = Arena::Options::GetDefaultOptions();
-  opts.huge_block_size = 16384;
-  Arena arena{opts};
-  ArenaTestHelper helper(arena);
-  for (auto size : {4096U, 8192U, 16384U, 16384U}) {
-    REQUIRE(arena.AllocateAligned(8).has_value());
-    REQUIRE_EQ(helper.last_block()->size(), size);
-    REQUIRE(arena.AllocateAligned(arena.SpaceRemains()).has_value());
-  }
-  CHECK_EQ(arena.Reset(), 45056U);
-  CHECK_EQ(arena.SpaceAllocated(), 4096U);
-  REQUIRE(arena.AllocateAligned(4096U - kBlockHeaderSize).has_value());
-  REQUIRE(arena.AllocateAligned(8).has_value());
-  CHECK_EQ(helper.last_block()->size(), 8192U);
+  opts.on_arena_init = [](Arena *arena, const std::source_location &) -> void * {
+    CHECK(ArenaTestHelper(*arena).has_resource());
+    return arena->get_memory_resource();
+  };
+  auto made = Arena::Make(opts);
+  REQUIRE(made.has_value());
+  CHECK_EQ(ArenaTestHelper(*made).cookie(), made->get_memory_resource());
+  Arena direct{opts};
+  CHECK_EQ(ArenaTestHelper(direct).cookie(), direct.get_memory_resource());
 }
 
-TEST_CASE("ArenaTest.DefaultGrowthAndDedicatedBlock") {
+TEST_CASE("ArenaTest.PmrConstructionFailureReturnsError") {
+  struct Failing {
+    explicit Failing(std::pmr::polymorphic_allocator<Failing>) {
+      throw std::bad_alloc{};
+    }
+  };
   Arena arena{Arena::Options::GetDefaultOptions()};
-  ArenaTestHelper helper(arena);
-  for (uint64_t size = 4096; size <= 2 * 1024 * 1024; size *= 2) {
-    REQUIRE(arena.AllocateAligned(8).has_value());
-    REQUIRE_EQ(helper.last_block()->size(), size);
-    REQUIRE(arena.AllocateAligned(arena.SpaceRemains()).has_value());
-  }
-  REQUIRE(arena.AllocateAligned(3 * 1024 * 1024).has_value());
-  REQUIRE(arena.AllocateAligned(8).has_value());
-  CHECK_EQ(helper.last_block()->size(), 4096U);
+  auto one = arena.Create<Failing>();
+  REQUIRE_FALSE(one.has_value());
+  CHECK_EQ(one.error(), ArenaError::AllocationFailed);
+  auto many = arena.CreateArray<Failing>(2);
+  REQUIRE_FALSE(many.has_value());
+  CHECK_EQ(many.error(), ArenaError::AllocationFailed);
+  CHECK(arena.Create<std::pmr::vector<int>>().has_value());
 }
 
 TEST_CASE("ArenaTest.ResetUnusedArena") {

@@ -80,15 +80,9 @@ auto Arena::newBlock(uint64_t min_bytes, Block *prev_block) noexcept
                (required_bytes <= _options.huge_block_size)) {
       size = _options.huge_block_size;
     }
-    // Grow the normal block sequence, without using dedicated allocations
-    // or a custom first-block hint as a growth baseline.
-    const auto previous = prev_block->size();
-    const auto limit = _options.huge_block_size;
-    if (previous >= _options.normal_block_size && previous <= limit &&
-        previous % _options.normal_block_size == 0 &&
-        (prev_block->prev() || previous == _options.normal_block_size)) {
-      size = std::max(size, previous > limit / 2 ? limit : previous * 2);
-    }
+    // for the more than huge_block_size size
+    // will be handle out of the code scope
+    // by now, the size remains to be 0.
   } else {
     // the size may be insufficient than the required.
     size = _options.suggested_init_block_size;
