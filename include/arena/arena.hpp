@@ -388,9 +388,8 @@ public:
     [[nodiscard, gnu::always_inline]] inline auto
     has_enough_space(uint64_t size, uint64_t alignment) -> bool {
       auto [_, alignment_waste] = AlignPos(Pos(), alignment);
-      // the size is no need to align, because the AlignPos has done the ptr
-      // alignment, and _limit is aligned to 16.
-      return _pos + alignment_waste + size <= _limit;
+      const uint64_t avail = remain();
+      return alignment_waste <= avail && size <= avail - alignment_waste;
     }
 
     void run_cleanups() noexcept {
@@ -437,11 +436,13 @@ public:
     [[nodiscard]] auto get_arena() const -> Arena * { return _arena; }
 
   protected:
-    auto do_allocate(size_t bytes, size_t alignment) noexcept
-        -> void * override {
-      return _arena->allocateAligned(bytes, std::max<uint64_t>(kByteSize, alignment))
-          .transform([](char *ptr) { return static_cast<void *>(ptr); })
-          .value_or(nullptr);
+    auto do_allocate(size_t bytes, size_t alignment) -> void * override {
+      auto result = _arena->allocateAligned(
+          bytes, std::max<uint64_t>(kByteSize, alignment));
+      if (!result) [[unlikely]] {
+        throw std::bad_alloc();
+      }
+      return static_cast<void *>(*result);
     }
 
     void do_deallocate([[maybe_unused]] void * /*unused*/,
@@ -529,6 +530,12 @@ public:
    * After Reset, Arena can be used as the new Arena Object.
    */
   inline auto Reset() noexcept -> uint64_t {
+    if (_last_block == nullptr) {
+      if (_options.on_arena_reset != nullptr) [[unlikely]] {
+        _options.on_arena_reset(this, _cookie, 0, 0);
+      }
+      return 0;
+    }
     // free all blocks except the first block
     uint64_t all_waste_space = free_blocks_except_head();
     if (_options.on_arena_reset != nullptr) [[unlikely]] {
@@ -556,7 +563,7 @@ public:
    */
   [[nodiscard, gnu::always_inline]] inline auto SpaceRemains() const noexcept
       -> uint64_t {
-    return _last_block->remain();
+    return _last_block == nullptr ? 0ULL : _last_block->remain();
   }
 
   /*
@@ -567,7 +574,7 @@ public:
    */
   template <Creatable T, typename... Args>
   [[nodiscard]] auto Create(Args &&...args) noexcept -> Expected<T *> {
-    return allocateAligned(sizeof(T))
+    return allocateAligned(sizeof(T), std::max<uint64_t>(kByteSize, alignof(T)))
         .transform([&, this](char *ptr) {
           Construct<T>(ptr, *this, std::forward<Args>(args)...);
           return reinterpret_cast<T *>(ptr);
@@ -599,16 +606,17 @@ public:
       return std::unexpected(ArenaError::OverflowDetected);
     }
     const uint64_t size = sizeof(T) * num;
-    return allocateAligned(size).transform([&](char *ptr) {
-      T *curr = reinterpret_cast<T *>(ptr);
-      for (uint64_t i = 0; i < num; ++i) {
-        Construct<T>(curr++, *this);
-      }
-      if (_options.on_arena_allocation != nullptr) [[unlikely]] {
-        _options.on_arena_allocation(&typeid(T), size, _cookie);
-      }
-      return reinterpret_cast<T *>(ptr);
-    });
+    return allocateAligned(size, std::max<uint64_t>(kByteSize, alignof(T)))
+        .transform([&](char *ptr) {
+          T *curr = reinterpret_cast<T *>(ptr);
+          for (uint64_t i = 0; i < num; ++i) {
+            Construct<T>(curr++, *this);
+          }
+          if (_options.on_arena_allocation != nullptr) [[unlikely]] {
+            _options.on_arena_allocation(&typeid(T), size, _cookie);
+          }
+          return reinterpret_cast<T *>(ptr);
+        });
   }
 
   /*
@@ -633,10 +641,11 @@ public:
    */
   [[nodiscard]] auto
   AllocateAlignedAndAddCleanup(uint64_t bytes, void (*cleanup)(void *),
-                               void *element = nullptr) noexcept
+                               void *element = nullptr,
+                               uint64_t alignment = kByteSize) noexcept
       -> Expected<char *> {
-    return allocateAligned(bytes).and_then(
-        [&, this](char *ptr) -> Expected<char *> {
+    return allocateAligned(bytes, alignment)
+        .and_then([&, this](char *ptr) -> Expected<char *> {
           return addCleanup(element == nullptr ? ptr : element, cleanup)
               .transform([&, this, ptr]() {
                 if (_options.on_arena_allocation != nullptr) [[unlikely]] {

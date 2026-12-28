@@ -39,15 +39,13 @@ Arena::Block::Block(uint64_t size, Block *prev)
 
 auto Arena::Block::AlignPos(char *ptr, uint64_t alignment) noexcept
     -> Arena::Block::Alignment {
-  Assert(alignment >= kByteSize, "AlignPos need alignment >= 8");    // NOLINT
-  Assert(alignment <= kInt256Size, "AlignPos need alignment <= 32"); // NOLINT
-  // if aligment == 9, this function is useless, but if is expensive, just do
-  // the calculation below.
+  Assert(alignment >= kByteSize, "AlignPos need alignment >= 8"); // NOLINT
+  Assert((alignment & (alignment - 1)) == 0,
+         "AlignPos need power-of-two alignment"); // NOLINT
   auto ptr_as_int = reinterpret_cast<uint64_t>(ptr);
-  auto reminder = ptr_as_int % alignment;
-  // auto forward = (reminder == 0) ? 0 : (alignment - reminder);
-  // remove if in below code
-  auto forward = alignment * uint64_t(bool(reminder)) - reminder;
+  auto mask = alignment - 1;
+  auto aligned_int = (ptr_as_int + mask) & ~mask;
+  auto forward = aligned_int - ptr_as_int;
   return {ptr + forward,
           forward}; // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
@@ -57,17 +55,19 @@ auto Arena::Block::AlignPos(char *ptr, uint64_t alignment) noexcept
  */
 auto Arena::newBlock(uint64_t min_bytes, Block *prev_block) noexcept
     -> Expected<Arena::Block *> {
-  uint64_t required_bytes = min_bytes + kBlockHeaderSize;
-  uint64_t size = 0;
-
   if (min_bytes > std::numeric_limits<uint64_t>::max() - kBlockHeaderSize) {
     auto output_message =
         fmt::format("newBlock need too many min_bytes : {}, it add "
                     "kBlockHeaderSize more than uint64_t max.",
                     min_bytes);
-    _options.logger_func(output_message);
+    if (_options.logger_func != nullptr) {
+      _options.logger_func(output_message);
+    }
     return std::unexpected(ArenaError::OverflowDetected);
   }
+
+  uint64_t required_bytes = min_bytes + kBlockHeaderSize;
+  uint64_t size = 0;
 
   // it was not called in the Arena's first chance.
   if (prev_block != nullptr) [[likely]] {
@@ -75,7 +75,7 @@ auto Arena::newBlock(uint64_t min_bytes, Block *prev_block) noexcept
     if (required_bytes <= _options.normal_block_size) {
       size = _options.normal_block_size;
     } else if (required_bytes <= _options.huge_block_size / kThresholdHuge) {
-      size = align::AlignUp(min_bytes, _options.normal_block_size);
+      size = align::AlignUp(required_bytes, _options.normal_block_size);
     } else if ((required_bytes > _options.huge_block_size / kThresholdHuge) &&
                (required_bytes <= _options.huge_block_size)) {
       size = _options.huge_block_size;
@@ -141,20 +141,32 @@ void Arena::Block::Reset() noexcept {
  */
 auto Arena::allocateAligned(uint64_t bytes, uint64_t alignment) noexcept
     -> Expected<char *> {
+  if (bytes > std::numeric_limits<uint64_t>::max() - kByteSizeMask) {
+    return std::unexpected(ArenaError::OverflowDetected);
+  }
+  const uint64_t effective_alignment = std::max<uint64_t>(kByteSize, alignment);
+  Assert((effective_alignment & (effective_alignment - 1)) == 0,
+         "allocateAligned requires power-of-two alignment"); // NOLINT
   uint64_t needed = align_size(bytes);
 
   auto ensure_space = [&, this]() -> Expected<void> {
-    if (!need_create_new_block(needed, alignment)) {
+    if (!need_create_new_block(needed, effective_alignment)) {
       return {};
     }
-    return newBlock(needed, _last_block)
+    // Block allocations are at least kByteSize-aligned; reserve worst-case
+    // alignment slack so monopolized blocks never overflow when alignment > 16.
+    const uint64_t alignment_padding = effective_alignment - kByteSize;
+    if (needed > std::numeric_limits<uint64_t>::max() - alignment_padding) {
+      return std::unexpected(ArenaError::OverflowDetected);
+    }
+    return newBlock(needed + alignment_padding, _last_block)
         .transform([&, this](Block *block) { _last_block = block; });
   };
 
   return ensure_space().transform([&, this]() {
-    char *ptr = _last_block->alloc(needed, alignment);
-    Assert((reinterpret_cast<uint64_t>(ptr) & kByteSizeMask) == 0,
-           "alloc result should aligned kByteSize");
+    char *ptr = _last_block->alloc(needed, effective_alignment);
+    Assert((reinterpret_cast<uint64_t>(ptr) & (effective_alignment - 1)) == 0,
+           "alloc result should satisfy requested alignment");
     return ptr;
   });
 }

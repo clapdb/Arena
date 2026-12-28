@@ -1684,4 +1684,127 @@ TEST_CASE("ArenaHelper") {
                 "arena_managed_struct should not have full managed tag");
 }
 
+TEST_CASE("ArenaTest.ResetUnusedArena") {
+  Arena arena{Arena::Options::GetDefaultOptions()};
+  CHECK_EQ(arena.SpaceAllocated(), 0ULL);
+  CHECK_EQ(arena.SpaceRemains(), 0ULL);
+  CHECK_EQ(arena.Reset(), 0ULL);
+  CHECK_EQ(arena.SpaceAllocated(), 0ULL);
+  CHECK_EQ(arena.SpaceRemains(), 0ULL);
+
+  auto ptr = arena.AllocateAligned(64);
+  REQUIRE(ptr.has_value());
+  CHECK_GT(arena.SpaceAllocated(), 0ULL);
+}
+
+TEST_CASE("ArenaTest.OverAlignedCreateAndCreateArray") {
+  struct alignas(16) Aligned16 {
+    uint64_t a;
+    uint64_t b;
+  };
+  struct alignas(32) Aligned32 {
+    uint64_t data[4];
+  };
+  struct alignas(64) Aligned64 {
+    uint64_t data[8];
+  };
+
+  Arena arena{Arena::Options::GetDefaultOptions()};
+  // Advance cursor by 8 bytes so subsequent over-aligned requests must pad.
+  REQUIRE(arena.Create<uint8_t>(1).has_value());
+
+  auto p16 = arena.Create<Aligned16>();
+  REQUIRE(p16.has_value());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(*p16) % alignof(Aligned16), 0ULL);
+
+  REQUIRE(arena.Create<uint8_t>(2).has_value());
+  auto p32 = arena.Create<Aligned32>();
+  REQUIRE(p32.has_value());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(*p32) % alignof(Aligned32), 0ULL);
+
+  REQUIRE(arena.Create<uint8_t>(3).has_value());
+  auto p64 = arena.Create<Aligned64>();
+  REQUIRE(p64.has_value());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(*p64) % alignof(Aligned64), 0ULL);
+
+  REQUIRE(arena.Create<uint8_t>(4).has_value());
+  auto arr64 = arena.CreateArray<Aligned64>(4);
+  REQUIRE(arr64.has_value());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(*arr64) % alignof(Aligned64), 0ULL);
+}
+
+namespace {
+struct OffsetBlockAllocatorState {
+  uint64_t offset = 8;
+  void *raw_base = nullptr;
+  char *returned_block = nullptr;
+  std::size_t requested_size = 0;
+};
+
+OffsetBlockAllocatorState *g_offset_alloc_state = nullptr;
+
+auto offset_block_alloc(std::size_t size) -> void * {
+  auto *state = g_offset_alloc_state;
+  // Allocate a 128-byte aligned base buffer and intentionally shift by `offset`
+  // (e.g. +8 or +16) so the block header starts at a non-32/64-aligned address.
+  constexpr std::size_t kBaseAlign = 128;
+  const std::size_t total =
+      ((size + state->offset + kBaseAlign - 1) / kBaseAlign) * kBaseAlign;
+  state->raw_base = std::aligned_alloc(kBaseAlign, total);
+  state->requested_size = size;
+  state->returned_block =
+      static_cast<char *>(state->raw_base) + state->offset;
+  return state->returned_block;
+}
+
+void offset_block_dealloc(void *ptr) {
+  auto *state = g_offset_alloc_state;
+  CHECK_EQ(ptr, static_cast<void *>(state->returned_block));
+  std::free(state->raw_base);
+  state->raw_base = nullptr;
+  state->returned_block = nullptr;
+}
+
+auto failing_block_alloc(std::size_t /*size*/) -> void * { return nullptr; }
+} // namespace
+
+TEST_CASE("ArenaTest.LargeOverAlignedMonopolizedBlock") {
+  for (uint64_t offset : {8ULL, 16ULL}) {
+    for (uint64_t alignment : {32ULL, 64ULL, 128ULL}) {
+      OffsetBlockAllocatorState state{.offset = offset};
+      g_offset_alloc_state = &state;
+      auto opts = Arena::Options::GetDefaultOptions();
+      opts.suggested_init_block_size = 4096;
+      opts.normal_block_size = 4096;
+      opts.huge_block_size = 65536;
+      opts.block_alloc = &offset_block_alloc;
+      opts.block_dealloc = &offset_block_dealloc;
+
+      {
+        Arena arena{opts};
+        // Request larger than suggested_init_block_size so the block is
+        // monopolized.
+        constexpr uint64_t kBytes = 8192;
+        auto ptr = arena.AllocateAligned(kBytes, alignment);
+        REQUIRE(ptr.has_value());
+        CHECK_EQ(reinterpret_cast<uintptr_t>(*ptr) % alignment, 0ULL);
+        // Verify the returned range fits strictly inside the allocated block.
+        CHECK_GE(*ptr, state.returned_block);
+        CHECK_LE(*ptr + kBytes, state.returned_block + state.requested_size);
+        // Touch every byte to verify safety under sanitizers.
+        std::memset(*ptr, 0x5A, kBytes);
+      }
+      g_offset_alloc_state = nullptr;
+    }
+  }
+}
+
+TEST_CASE("ArenaTest.PmrDoAllocateThrowsBadAllocOnOom") {
+  auto opts = Arena::Options::GetDefaultOptions();
+  opts.block_alloc = &failing_block_alloc;
+  Arena arena{opts};
+  auto *mr = arena.get_memory_resource();
+  CHECK_THROWS_AS((void)mr->allocate(64, 8), std::bad_alloc);
+}
+
 } // namespace arena
