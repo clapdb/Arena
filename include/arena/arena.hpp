@@ -470,7 +470,9 @@ public:
                                      std::source_location::current()) noexcept
       -> Expected<Arena> {
     Arena arena(std::move(opts), loc);
-    if (arena._resource == nullptr) {
+    try {
+      (void)arena.get_memory_resource();
+    } catch (const std::bad_alloc &) {
       return std::unexpected(ArenaError::ResourceInitFailed);
     }
     return arena;
@@ -508,7 +510,6 @@ public:
       _options.on_arena_destruction(this, _cookie, _space_allocated,
                                     all_waste_space);
     }
-    // free memory_resource first
     delete _resource;
   }
 
@@ -656,11 +657,12 @@ public:
         });
   }
 
-  [[gnu::always_inline]] inline auto get_memory_resource() noexcept
-      -> memory_resource * {
-    Assert(_resource != nullptr,
-           "memory_resource should make sure _resource is not nullptr, or "
-           "dereference crash"); // NOLINT
+  // Keep the resource address stable for PMR containers across Arena moves.
+  // Raw-only arenas need no resource allocation.
+  [[gnu::always_inline]] inline auto get_memory_resource() -> memory_resource * {
+    if (_resource == nullptr) [[unlikely]] {
+      _resource = new memory_resource{this};
+    }
     return _resource;
   };
 
@@ -708,15 +710,6 @@ private:
     Assert(_options.suggested_init_block_size > 0,
            "suggested_init_block_size must be > 0");
 
-    try {
-      _resource = new memory_resource{this};
-    } catch (std::bad_alloc &ex) {
-      _resource = nullptr;
-      if (_options.logger_func != nullptr) {
-        _options.logger_func("new memory resource failed while Arena::init");
-      }
-      return std::unexpected(ArenaError::ResourceInitFailed);
-    }
     if (_options.on_arena_init != nullptr) [[unlikely]] {
       _cookie = _options.on_arena_init(this, loc);
     }

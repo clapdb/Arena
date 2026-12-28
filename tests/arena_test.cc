@@ -563,6 +563,7 @@ public:
   auto free_all_blocks() noexcept -> uint64_t {
     return _arena.free_all_blocks();
   }
+  bool has_resource() const { return _arena._resource != nullptr; }
   auto cookie() -> void * { return _arena._cookie; }
 
 private:
@@ -1682,6 +1683,49 @@ TEST_CASE("ArenaHelper") {
                 "arena_managed_struct should have full managed tag");
   static_assert(not is_arena_full_managable<arena_non_managed_struct>::value,
                 "arena_managed_struct should not have full managed tag");
+}
+
+TEST_CASE("ArenaTest.LazyResourceSurvivesMove") {
+  Arena source{Arena::Options::GetDefaultOptions()};
+  REQUIRE(source.AllocateAligned(64).has_value());
+  CHECK_FALSE(ArenaTestHelper(source).has_resource());
+  auto *resource = source.get_memory_resource();
+  Arena target{std::move(source)};
+  CHECK_EQ(target.get_memory_resource(), resource);
+  CHECK_EQ(resource->get_arena(), &target);
+  auto *value = resource->allocate(128, 64);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(value) % 64, 0);
+  resource->deallocate(value, 128, 64);
+}
+
+TEST_CASE("ArenaTest.GeometricBlocksRespectCapAndReset") {
+  auto opts = Arena::Options::GetDefaultOptions();
+  opts.huge_block_size = 16384;
+  Arena arena{opts};
+  ArenaTestHelper helper(arena);
+  for (auto size : {4096U, 8192U, 16384U, 16384U}) {
+    REQUIRE(arena.AllocateAligned(8).has_value());
+    REQUIRE_EQ(helper.last_block()->size(), size);
+    REQUIRE(arena.AllocateAligned(arena.SpaceRemains()).has_value());
+  }
+  CHECK_EQ(arena.Reset(), 45056U);
+  CHECK_EQ(arena.SpaceAllocated(), 4096U);
+  REQUIRE(arena.AllocateAligned(4096U - kBlockHeaderSize).has_value());
+  REQUIRE(arena.AllocateAligned(8).has_value());
+  CHECK_EQ(helper.last_block()->size(), 8192U);
+}
+
+TEST_CASE("ArenaTest.DefaultGrowthAndDedicatedBlock") {
+  Arena arena{Arena::Options::GetDefaultOptions()};
+  ArenaTestHelper helper(arena);
+  for (uint64_t size = 4096; size <= 2 * 1024 * 1024; size *= 2) {
+    REQUIRE(arena.AllocateAligned(8).has_value());
+    REQUIRE_EQ(helper.last_block()->size(), size);
+    REQUIRE(arena.AllocateAligned(arena.SpaceRemains()).has_value());
+  }
+  REQUIRE(arena.AllocateAligned(3 * 1024 * 1024).has_value());
+  REQUIRE(arena.AllocateAligned(8).has_value());
+  CHECK_EQ(helper.last_block()->size(), 4096U);
 }
 
 TEST_CASE("ArenaTest.ResetUnusedArena") {
